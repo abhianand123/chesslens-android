@@ -1,5 +1,6 @@
 package com.chesslens.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -98,6 +99,7 @@ fun BoardEditorScreen(
     onLoadFen: (String) -> Unit
 ) {
     val context = LocalContext.current
+    BackHandler(onBack = onClose)
     val imageLoader = rememberSvgImageLoader()
     val density = LocalDensity.current
 

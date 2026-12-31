@@ -95,6 +95,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var reviewJob: Job? = null
     private var botJob: Job? = null
+    private val modeBackStack = ArrayDeque<AppMode>()
 
     private val _uiState = MutableStateFlow(ChessUiState())
     val uiState: StateFlow<ChessUiState> = _uiState.asStateFlow()
@@ -182,10 +183,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- Mode Switching ---
-    fun setMode(mode: AppMode) {
-        if (mode == _uiState.value.mode) return
+    fun setMode(mode: AppMode, recordBackStack: Boolean = true) {
+        val current = _uiState.value.mode
+        if (mode == current) return
+        if (recordBackStack) {
+            modeBackStack.addLast(current)
+            if (modeBackStack.size > 10) modeBackStack.removeFirst()
+        }
         engine.stopAnalysis()
         reviewJob?.cancel()
+        reviewJob = null
         botJob?.cancel()
         _uiState.update { it.copy(mode = mode, isReviewing = false, botThinking = false) }
         when (mode) {
@@ -205,6 +212,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Handle Android system Back button naturally:
+     * returns true if consumed (navigated back inside the app), false if at root.
+     */
+    fun handleSystemBack(): Boolean {
+        val s = _uiState.value
+        if (s.showEditor) {
+            openEditor(false)
+            return true
+        }
+        if (modeBackStack.isNotEmpty()) {
+            val prev = modeBackStack.removeLast()
+            setMode(prev, recordBackStack = false)
+            return true
+        }
+        if (s.mode != AppMode.SELF_ANALYSIS) {
+            setMode(AppMode.SELF_ANALYSIS, recordBackStack = false)
+            return true
+        }
+        val cur = tree.currentNode
+        if (!cur.isInMainLine()) {
+            backToMainLine()
+            return true
+        }
+        if (cur.parent != null) {
+            goBack()
+            return true
+        }
+        return false
+    }
+
     // --- Board Moves & Navigation ---
     fun onSquareMove(from: Square, to: Square, promotion: Piece = Piece.NONE) {
         val s = _uiState.value
@@ -214,6 +252,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (board.sideToMove != expectedHumanSide || s.botThinking) return
         }
 
+        // Playing a move during Game Review cleanly stops the background review (preserving completed badges)
+        // and switches smoothly to Self-Analysis so the tree & engine never fight or freeze!
+        var switchedToAnalysis = false
+        if (s.isReviewing || s.mode == AppMode.GAME_REVIEW) {
+            reviewJob?.cancel()
+            reviewJob = null
+            engine.stopAnalysis()
+            if (s.mode == AppMode.GAME_REVIEW) {
+                modeBackStack.addLast(AppMode.GAME_REVIEW)
+                if (modeBackStack.size > 10) modeBackStack.removeFirst()
+                _uiState.update { it.copy(mode = AppMode.SELF_ANALYSIS, isReviewing = false) }
+                switchedToAnalysis = true
+            } else {
+                _uiState.update { it.copy(isReviewing = false) }
+            }
+        }
+
         val moved = tree.playMove(from, to, promotion) ?: return
         sound.playMove(
             isCapture = moved.isCapture,
@@ -221,7 +276,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isCheckmate = moved.isCheckmate,
             isGameEnd = moved.isCheckmate
         )
-        syncFromTree(playEngine = s.mode == AppMode.SELF_ANALYSIS)
+        syncFromTree(playEngine = switchedToAnalysis || s.mode == AppMode.SELF_ANALYSIS)
 
         if (s.mode == AppMode.PLAY_BOT && s.botGameActive && !moved.isCheckmate) {
             val board = Board().apply { loadFromFen(moved.fen) }
@@ -246,33 +301,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun goRoot() {
         tree.goToRoot()
         sound.playMove()
-        syncFromTree(playEngine = true)
+        syncFromTree(playEngine = _uiState.value.mode == AppMode.SELF_ANALYSIS)
     }
 
     fun goBack() {
         val prev = tree.currentNode
         val next = tree.goBack()
         if (next !== prev) sound.playMove(isCapture = next.isCapture, isCheck = next.isCheck)
-        syncFromTree(playEngine = true)
+        syncFromTree(playEngine = _uiState.value.mode == AppMode.SELF_ANALYSIS)
     }
 
     fun goForward() {
         val prev = tree.currentNode
         val next = tree.goForward()
         if (next !== prev) sound.playMove(isCapture = next.isCapture, isCheck = next.isCheck, isCheckmate = next.isCheckmate)
-        syncFromTree(playEngine = true)
+        syncFromTree(playEngine = _uiState.value.mode == AppMode.SELF_ANALYSIS)
     }
 
     fun goEnd() {
         val next = tree.goToEndOfCurrentLine()
         sound.playMove(isCapture = next.isCapture, isCheck = next.isCheck, isCheckmate = next.isCheckmate)
-        syncFromTree(playEngine = true)
+        syncFromTree(playEngine = _uiState.value.mode == AppMode.SELF_ANALYSIS)
     }
 
     fun jumpToNode(node: MoveNode) {
         tree.jumpToNode(node)
         sound.playMove(isCapture = node.isCapture, isCheck = node.isCheck, isCheckmate = node.isCheckmate)
-        syncFromTree(playEngine = true)
+        syncFromTree(playEngine = _uiState.value.mode == AppMode.SELF_ANALYSIS)
     }
 
     fun jumpToMainLinePly(ply: Int) {
@@ -295,7 +350,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun backToMainLine() {
         tree.backToMainLine()
         sound.playMove()
-        syncFromTree(playEngine = true)
+        syncFromTree(playEngine = _uiState.value.mode == AppMode.SELF_ANALYSIS)
     }
 
     // --- Variation Tree Context Menu Actions ---
@@ -360,10 +415,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Full Game Review (Sequential MultiPV 2, depth 15) ---
-    fun startGameReview(depth: Int = 15) {
-        val main = tree.mainLineNodes()
-        if (main.isEmpty()) {
+    // --- Full Game Review (Sequential MultiPV 2, depth 12 + 2.2s movetime cap for smooth mobile speed) ---
+    fun startGameReview(depth: Int = 12) {
+        val snapshotMain = tree.mainLineNodes()
+        if (snapshotMain.isEmpty()) {
             toast("Load or play a game first to run Game Review")
             return
         }
@@ -379,72 +434,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         engine.updateReviewProgress(0f)
 
+        val rootFen = tree.root.fen
+        val reviewRunId = System.nanoTime()
         reviewJob = viewModelScope.launch {
-            val total = main.size + 1
-            val evalMap = LinkedHashMap<Int, PositionEvaluation>()
-            var prevEpl: Double? = null
+            try {
+                val total = snapshotMain.size + 1
+                val evalMap = LinkedHashMap<Int, PositionEvaluation>()
+                var prevEpl: Double? = null
 
-            val rootEval = engine.evaluatePosition(tree.root.fen, depth = depth, multiPv = 2)
-            if (rootEval == null) {
-                _uiState.update { it.copy(isReviewing = false) }
-                return@launch
-            }
-            evalMap[0] = rootEval
-            tree.updateNodeMetadata(
-                tree.root,
-                evalCp = rootEval.scoreCp,
-                evalMate = rootEval.mate,
-                winPercentWhite = rootEval.winPercentWhite,
-                bestMoveUci = rootEval.bestMoveUci
-            )
-            engine.updateReviewProgress(1f / total)
-            _uiState.update { it.copy(evalByPly = evalMap.toMap()) }
-
-            for (idx in main.indices) {
-                val curMain = tree.mainLineNodes()
-                val node = curMain.getOrNull(idx) ?: break
-                val evBefore = evalMap[idx] ?: break
-                val evAfter = engine.evaluatePosition(node.fen, depth = depth, multiPv = 2) ?: break
-                evalMap[idx + 1] = evAfter
-
-                val res = MoveClassifier.classify(node, evBefore, evAfter, prevEpl)
-                prevEpl = res.expectedPointsLost
-                val bestSan = evBefore.bestMoveUci?.let { uci ->
-                    val b = Board().apply { loadFromFen(node.parent?.fen ?: ChessUtils.START_FEN) }
-                    ChessUtils.uciToMove(b, uci)?.let { ChessUtils.moveToSan(b.fen, it) }
-                }
-
+                val rootEval = engine.evaluatePosition(rootFen, depth = depth, multiPv = 2)
+                    ?: return@launch
+                evalMap[0] = rootEval
                 tree.updateNodeMetadata(
-                    node,
-                    evalCp = evAfter.scoreCp,
-                    evalMate = evAfter.mate,
-                    winPercentWhite = evAfter.winPercentWhite,
-                    classification = res.classification,
-                    bestMoveUci = evBefore.bestMoveUci,
-                    bestMoveSan = bestSan,
-                    accuracy = res.accuracy
+                    tree.root,
+                    evalCp = rootEval.scoreCp,
+                    evalMate = rootEval.mate,
+                    winPercentWhite = rootEval.winPercentWhite,
+                    bestMoveUci = rootEval.bestMoveUci
                 )
+                engine.updateReviewProgress(1f / total)
+                _uiState.update { it.copy(evalByPly = evalMap.toMap()) }
 
-                val updatedMain = tree.mainLineNodes()
-                val summary = MoveClassifier.computeSummary(updatedMain)
-                engine.updateReviewProgress((idx + 2).toFloat() / total)
-                _uiState.update {
-                    it.copy(
-                        evalByPly = evalMap.toMap(),
-                        mainLineNodes = updatedMain,
-                        currentNode = tree.currentNode,
-                        reviewSummary = summary,
-                        treeVersion = it.treeVersion + 1
+                for (idx in snapshotMain.indices) {
+                    val curMain = tree.mainLineNodes()
+                    val node = curMain.getOrNull(idx) ?: break
+                    val evBefore = evalMap[idx] ?: break
+                    val evAfter = engine.evaluatePosition(node.fen, depth = depth, multiPv = 2)
+                        ?: break
+                    evalMap[idx + 1] = evAfter
+
+                    val res = MoveClassifier.classify(node, evBefore, evAfter, prevEpl)
+                    prevEpl = res.expectedPointsLost
+                    val bestSan = evBefore.bestMoveUci?.let { uci ->
+                        val b = Board().apply { loadFromFen(node.parent?.fen ?: ChessUtils.START_FEN) }
+                        ChessUtils.uciToMove(b, uci)?.let { ChessUtils.moveToSan(b.fen, it) }
+                    }
+
+                    // Re-resolve node by id in case tree mutated safely
+                    val liveNode = tree.mainLineNodes().firstOrNull { it.id == node.id } ?: break
+                    tree.updateNodeMetadata(
+                        liveNode,
+                        evalCp = evAfter.scoreCp,
+                        evalMate = evAfter.mate,
+                        winPercentWhite = evAfter.winPercentWhite,
+                        classification = res.classification,
+                        bestMoveUci = evBefore.bestMoveUci,
+                        bestMoveSan = bestSan,
+                        accuracy = res.accuracy
                     )
+
+                    val updatedMain = tree.mainLineNodes()
+                    val summary = MoveClassifier.computeSummary(updatedMain)
+                    engine.updateReviewProgress((idx + 2).toFloat() / total)
+                    _uiState.update {
+                        it.copy(
+                            evalByPly = evalMap.toMap(),
+                            mainLineNodes = updatedMain,
+                            currentNode = tree.currentNode,
+                            reviewSummary = summary,
+                            treeVersion = it.treeVersion + 1
+                        )
+                    }
+                }
+                if (evalMap.size == total) {
+                    sound.playNotify()
+                }
+            } finally {
+                // Guarantee isReviewing NEVER stays stuck at any percentage!
+                if (_uiState.value.isReviewing && reviewRunId != 0L) {
+                    _uiState.update { it.copy(isReviewing = false) }
                 }
             }
-            _uiState.update { it.copy(isReviewing = false) }
-            sound.playNotify()
         }
     }
 
     fun stopGameReview() {
         reviewJob?.cancel()
+        reviewJob = null
         engine.stopAnalysis()
         _uiState.update { it.copy(isReviewing = false) }
     }

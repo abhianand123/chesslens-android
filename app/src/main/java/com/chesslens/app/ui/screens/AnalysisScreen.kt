@@ -1,5 +1,6 @@
 package com.chesslens.app.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -117,6 +118,25 @@ fun AnalysisScreen(vm: MainViewModel) {
     var showCredits by remember { mutableStateOf(false) }
     var contextNode by remember { mutableStateOf<MoveNode?>(null) }
 
+    // Native Android Back button navigation: close open overlays first, then walk back through screens/modes/moves
+    BackHandler(
+        enabled = showCredits || showBotSetup || showThemes || showExport || showImport ||
+            contextNode != null || menuOpen || state.showEditor ||
+            state.mode != AppMode.SELF_ANALYSIS ||
+            (curNodeForBack(state.currentNode))
+    ) {
+        when {
+            showCredits -> showCredits = false
+            showBotSetup -> showBotSetup = false
+            showThemes -> showThemes = false
+            showExport -> showExport = false
+            showImport -> showImport = false
+            contextNode != null -> contextNode = null
+            menuOpen -> menuOpen = false
+            else -> vm.handleSystemBack()
+        }
+    }
+
     if (state.showEditor) {
         BoardEditorScreen(
             initialFen = state.fen,
@@ -131,9 +151,12 @@ fun AnalysisScreen(vm: MainViewModel) {
     val curNode = state.currentNode
     val inSideline = curNode != null && !curNode.isInMainLine()
 
+    // Strict FEN guard: never show stale arrows/lines/eval from a previous position
+    val currentLiveEval = state.liveEval?.takeIf { it.fen == state.fen }
+
     // Evaluation feeding EvalBar
     val barEval = when (state.mode) {
-        AppMode.SELF_ANALYSIS -> state.liveEval
+        AppMode.SELF_ANALYSIS -> currentLiveEval
         AppMode.GAME_REVIEW -> curNode?.let { state.evalByPly[it.ply] }
         AppMode.PLAY_BOT -> null
     }
@@ -142,11 +165,11 @@ fun AnalysisScreen(vm: MainViewModel) {
     val barWinPct = barEval?.winPercentWhite ?: curNode?.winPercentWhite ?: 50.0
 
     // Best move arrows: MultiPV 1/2/3 in Self-Analysis, single best move in Game Review
-    val bestArrows = remember(state.mode, state.engineEnabled, state.liveEval, curNode?.bestMoveUci, state.treeVersion) {
+    val bestArrows = remember(state.mode, state.engineEnabled, currentLiveEval, curNode?.bestMoveUci, state.treeVersion, state.fen) {
         when (state.mode) {
             AppMode.SELF_ANALYSIS -> {
                 if (!state.engineEnabled) emptyList()
-                else state.liveEval?.lines.orEmpty().take(3).mapIndexedNotNull { idx, line ->
+                else currentLiveEval?.lines.orEmpty().take(3).mapIndexedNotNull { idx, line ->
                     val uci = line.pvUci.firstOrNull() ?: return@mapIndexedNotNull null
                     if (uci.length < 4) return@mapIndexedNotNull null
                     val from = runCatching { Square.fromValue(uci.substring(0, 2).uppercase()) }.getOrNull() ?: return@mapIndexedNotNull null
@@ -543,6 +566,8 @@ private fun SelfAnalysisPanel(
     vm: MainViewModel,
     onLongPressNode: (MoveNode) -> Unit
 ) {
+    val matchingLiveEval = state.liveEval?.takeIf { it.fen == state.fen }
+
     // Live Depth & Engine Toggle Bar
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
@@ -552,7 +577,7 @@ private fun SelfAnalysisPanel(
         val depthLabel = when {
             state.batterySaverMs != null -> "${state.batterySaverMs / 1000}s cap"
             state.analysisTargetDepth == 0 -> "Depth: ∞"
-            else -> "d${state.liveEval?.depth ?: 0}/${state.analysisTargetDepth}"
+            else -> "d${matchingLiveEval?.depth ?: 0}/${state.analysisTargetDepth}"
         }
         FilterChip(
             selected = true,
@@ -609,7 +634,7 @@ private fun SelfAnalysisPanel(
                     CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp, color = ChessAccent)
                 }
             }
-            val lines = state.liveEval?.lines.orEmpty()
+            val lines = matchingLiveEval?.lines.orEmpty()
             if (lines.isEmpty()) {
                 Text("Calculating iterative MultiPV lines...", fontSize = 11.sp, color = ChessMuted)
             } else {
@@ -842,7 +867,7 @@ private fun GameReviewPanel(state: ChessUiState, vm: MainViewModel) {
             }
         } else {
             Button(
-                onClick = { vm.startGameReview(15) },
+                onClick = { vm.startGameReview(12) },
                 colors = ButtonDefaults.buttonColors(containerColor = ChessAccent, contentColor = Color(0xFF14180F))
             ) {
                 Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
@@ -1073,3 +1098,6 @@ private fun PlayerRow(
         }
     }
 }
+
+private fun curNodeForBack(node: MoveNode?): Boolean =
+    node != null && (node.parent != null || !node.isInMainLine())

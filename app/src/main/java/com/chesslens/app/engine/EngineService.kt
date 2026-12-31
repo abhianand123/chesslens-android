@@ -27,6 +27,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Native ARM64 Stockfish 19 UCI engine controller running libstockfish19.so via ProcessBuilder.
@@ -41,8 +42,17 @@ class EngineService(private val context: Context) {
     private val engineDispatcher = Executors.newSingleThreadExecutor { r ->
         Thread(r, "Stockfish19-UCI").apply { isDaemon = true }
     }.asCoroutineDispatcher()
+    // Dedicated stop thread so "stop" reaches Stockfish in <1ms even while readLine() blocks engineDispatcher
+    private val stopExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Stockfish19-Control").apply { isDaemon = true }
+    }
     private val scope = CoroutineScope(SupervisorJob() + engineDispatcher)
     private val mutex = Mutex()
+    private val writerLock = Any()
+    private val searchGeneration = AtomicLong(0L)
+
+    @Volatile
+    private var isGoActive = false
 
     private var process: Process? = null
     private var writer: BufferedWriter? = null
@@ -124,10 +134,30 @@ class EngineService(private val context: Context) {
     }
 
     private fun sendLocked(cmd: String) {
-        val w = writer ?: return
-        w.write(cmd)
-        w.newLine()
-        w.flush()
+        synchronized(writerLock) {
+            val w = writer ?: return
+            try {
+                w.write(cmd)
+                w.newLine()
+                w.flush()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Thread-safe immediate "stop" that bypasses engineDispatcher and mutex so Stockfish
+     * aborts an in-flight search in <1ms instead of deadlocking behind readLine().
+     */
+    private fun sendStopImmediate() {
+        stopExecutor.execute {
+            try {
+                if (process?.isAlive == true) {
+                    sendLocked("stop")
+                }
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun waitForTokenLocked(token: String) {
@@ -169,16 +199,12 @@ class EngineService(private val context: Context) {
     }
 
     fun stopAnalysis() {
+        searchGeneration.incrementAndGet()
         searchJob?.cancel()
         searchJob = null
         _isSearching.value = false
-        scope.launch {
-            try {
-                if (process?.isAlive == true) {
-                    sendLocked("stop")
-                }
-            } catch (_: Exception) {
-            }
+        if (isGoActive) {
+            sendStopImmediate()
         }
     }
 
@@ -188,8 +214,10 @@ class EngineService(private val context: Context) {
     }
 
     /**
-     * Start real-time iterative deepening MultiPV=3 search for Self-Analysis mode.
-     * Also optionally runs a quick 350ms opponent-threat query right after or when toggled.
+     * Lichess/Chess.com-style real-time iterative deepening MultiPV=3 search:
+     * - Monotonic generation token skips intermediate stale FENs when playing rapidly
+     * - Immediate off-dispatcher "stop" wakes Stockfish in <1ms (never deadlocks behind readLine)
+     * - Immediately clears previous FEN's eval/arrows/threat so stale graphics never linger
      */
     fun analyzePositionLive(
         fen: String,
@@ -197,19 +225,32 @@ class EngineService(private val context: Context) {
         batterySaverMs: Int? = null,
         showThreat: Boolean = false
     ) {
-        stopAnalysis()
+        val myGen = searchGeneration.incrementAndGet()
+        searchJob?.cancel()
+        searchJob = null
+
+        // Immediately clear stale arrows, threat arrow, and 3 lines for the old position
+        _liveEvaluation.value = null
         _threatArrow.value = null
+        _isSearching.value = false
+
+        if (isGoActive) {
+            sendStopImmediate()
+        }
 
         val term = terminalEval(fen)
         if (term != null) {
             _liveEvaluation.value = term
-            _isSearching.value = false
             return
         }
 
         searchJob = scope.launch {
             mutex.withLock {
+                // Skip instantly if a newer move was already played while waiting for the lock
+                if (myGen != searchGeneration.get()) return@withLock
                 if (!ensureStartedLocked()) return@withLock
+                if (myGen != searchGeneration.get()) return@withLock
+
                 if (currentSkill != 20) {
                     sendLocked("setoption name Skill Level value 20")
                     currentSkill = 20
@@ -218,15 +259,17 @@ class EngineService(private val context: Context) {
                     sendLocked("setoption name MultiPV value 3")
                     currentMultiPv = 3
                 }
+                // Synchronize stream cleanly after any interrupted previous search
                 sendLocked("isready")
                 waitForTokenLocked("readyok")
+                if (myGen != searchGeneration.get()) return@withLock
 
-                // Quick optional opponent threat query BEFORE launching infinite main search
+                // Optional quick opponent threat query (aborts cleanly if user moves again)
                 if (showThreat) {
                     val flipped = ChessUtils.flipSideToMoveFen(fen)
-                    if (flipped != null) {
-                        val threatMove = runQuickBestMoveLocked(flipped, moveTimeMs = 350, multiPv = 1)
-                        if (threatMove != null && threatMove.length >= 4) {
+                    if (flipped != null && myGen == searchGeneration.get()) {
+                        val threatMove = runQuickBestMoveLocked(flipped, moveTimeMs = 350, multiPv = 1, gen = myGen)
+                        if (threatMove != null && threatMove.length >= 4 && myGen == searchGeneration.get()) {
                             try {
                                 val from = Square.fromValue(threatMove.substring(0, 2).uppercase())
                                 val to = Square.fromValue(threatMove.substring(2, 4).uppercase())
@@ -235,10 +278,14 @@ class EngineService(private val context: Context) {
                             }
                         }
                     }
+                    if (myGen != searchGeneration.get()) return@withLock
                     if (currentMultiPv != 3) {
                         sendLocked("setoption name MultiPV value 3")
                         currentMultiPv = 3
                     }
+                    sendLocked("isready")
+                    waitForTokenLocked("readyok")
+                    if (myGen != searchGeneration.get()) return@withLock
                 }
 
                 val goCmd = when {
@@ -253,66 +300,92 @@ class EngineService(private val context: Context) {
 
                 _isSearching.value = true
                 sendLocked("position fen $fen")
+                isGoActive = true
                 sendLocked(goCmd)
 
                 try {
                     val r = reader ?: return@withLock
+                    var sentStop = false
                     while (true) {
                         val line = r.readLine() ?: break
-                        if (!coroutineContext.isActiveSafe()) {
-                            sendLocked("stop")
-                            // Drain until bestmove so stream stays synchronized
-                            drainUntilBestMoveLocked(r)
-                            break
+                        if (myGen != searchGeneration.get()) {
+                            if (!sentStop) {
+                                sentStop = true
+                                sendLocked("stop")
+                            }
+                            if (line.startsWith("bestmove ")) {
+                                break
+                            }
+                            continue
                         }
                         if (line.startsWith("info ") && line.contains(" pv ") && !line.contains("upperbound") && !line.contains("lowerbound")) {
                             val parsed = parseInfoLine(line, fen, turnIsWhite)
-                            if (parsed != null && parsed.multipv in 1..3) {
+                            if (parsed != null && parsed.multipv in 1..3 && myGen == searchGeneration.get()) {
                                 val existing = linesMap[parsed.multipv]
                                 if (existing == null || parsed.depth >= existing.depth) {
                                     linesMap[parsed.multipv] = parsed
                                 }
                                 val now = System.currentTimeMillis()
-                                if (now - lastEmitMs >= 80L || parsed.depth >= targetDepth) {
+                                if (now - lastEmitMs >= 70L || (targetDepth > 0 && parsed.depth >= targetDepth)) {
                                     lastEmitMs = now
-                                    _liveEvaluation.value = buildPositionEval(fen, linesMap, null, turnIsWhite)
+                                    if (myGen == searchGeneration.get()) {
+                                        _liveEvaluation.value = buildPositionEval(fen, linesMap, null, turnIsWhite)
+                                    }
                                 }
                             }
                         } else if (line.startsWith("bestmove ")) {
-                            val best = line.split(Regex("\\s+")).getOrNull(1)?.takeIf { it != "(none)" }
-                            _liveEvaluation.value = buildPositionEval(fen, linesMap, best, turnIsWhite)
+                            if (myGen == searchGeneration.get()) {
+                                val best = line.split(Regex("\\s+")).getOrNull(1)?.takeIf { it != "(none)" }
+                                _liveEvaluation.value = buildPositionEval(fen, linesMap, best, turnIsWhite)
+                            }
                             break
                         }
                     }
                 } catch (_: CancellationException) {
-                    try {
+                    if (isGoActive) {
                         sendLocked("stop")
                         reader?.let { drainUntilBestMoveLocked(it) }
-                    } catch (_: Exception) {
                     }
                 } finally {
-                    _isSearching.value = false
+                    isGoActive = false
+                    if (myGen == searchGeneration.get()) {
+                        _isSearching.value = false
+                    }
                 }
             }
         }
     }
 
-    private fun runQuickBestMoveLocked(fen: String, moveTimeMs: Int, multiPv: Int): String? {
+    private fun runQuickBestMoveLocked(fen: String, moveTimeMs: Int, multiPv: Int, gen: Long): String? {
         if (currentMultiPv != multiPv) {
             sendLocked("setoption name MultiPV value $multiPv")
             currentMultiPv = multiPv
         }
         sendLocked("isready")
         waitForTokenLocked("readyok")
+        if (gen != searchGeneration.get()) return null
         sendLocked("position fen $fen")
+        isGoActive = true
         sendLocked("go movetime $moveTimeMs")
-        val r = reader ?: return null
+        val r = reader ?: run {
+            isGoActive = false
+            return null
+        }
+        var sentStop = false
         while (true) {
-            val line = r.readLine() ?: return null
+            val line = r.readLine() ?: break
+            if (gen != searchGeneration.get() && !sentStop) {
+                sentStop = true
+                sendLocked("stop")
+            }
             if (line.startsWith("bestmove ")) {
+                isGoActive = false
+                if (gen != searchGeneration.get()) return null
                 return line.split(Regex("\\s+")).getOrNull(1)?.takeIf { it != "(none)" }
             }
         }
+        isGoActive = false
+        return null
     }
 
     private fun drainUntilBestMoveLocked(r: BufferedReader) {
@@ -324,8 +397,14 @@ class EngineService(private val context: Context) {
 
     /**
      * Evaluate a single position (used by full Game Review).
+     * Includes a per-position movetime cap (like Lichess/Chess.com) so complex positions never stall the progress bar.
      */
-    suspend fun evaluatePosition(fen: String, depth: Int = 15, multiPv: Int = 2): PositionEvaluation? {
+    suspend fun evaluatePosition(
+        fen: String,
+        depth: Int = 12,
+        multiPv: Int = 2,
+        maxMoveTimeMs: Int = 2200
+    ): PositionEvaluation? {
         val term = terminalEval(fen)
         if (term != null) return term
 
@@ -348,26 +427,41 @@ class EngineService(private val context: Context) {
 
                 val turnIsWhite = fen.split(Regex("\\s+")).getOrNull(1) != "b"
                 val linesMap = LinkedHashMap<Int, EngineLine>()
+                val reviewGen = searchGeneration.get()
                 sendLocked("position fen $fen")
-                sendLocked("go depth $depth")
+                isGoActive = true
+                sendLocked("go depth $depth movetime $maxMoveTimeMs")
 
-                val r = reader ?: return@withLock null
-                var bestMove: String? = null
-                while (true) {
-                    val line = r.readLine() ?: break
-                    if (line.startsWith("info ") && line.contains(" pv ") && !line.contains("upperbound") && !line.contains("lowerbound")) {
-                        val parsed = parseInfoLine(line, fen, turnIsWhite)
-                        if (parsed != null && parsed.multipv in 1..multiPv) {
-                            val existing = linesMap[parsed.multipv]
-                            if (existing == null || parsed.depth >= existing.depth) {
-                                linesMap[parsed.multipv] = parsed
-                            }
-                        }
-                    } else if (line.startsWith("bestmove ")) {
-                        bestMove = line.split(Regex("\\s+")).getOrNull(1)?.takeIf { it != "(none)" }
-                        break
-                    }
+                val r = reader ?: run {
+                    isGoActive = false
+                    return@withLock null
                 }
+                var bestMove: String? = null
+                var aborted = false
+                try {
+                    while (true) {
+                        val line = r.readLine() ?: break
+                        if (reviewGen != searchGeneration.get() && !aborted) {
+                            aborted = true
+                            sendLocked("stop")
+                        }
+                        if (line.startsWith("info ") && line.contains(" pv ") && !line.contains("upperbound") && !line.contains("lowerbound")) {
+                            val parsed = parseInfoLine(line, fen, turnIsWhite)
+                            if (parsed != null && parsed.multipv in 1..multiPv) {
+                                val existing = linesMap[parsed.multipv]
+                                if (existing == null || parsed.depth >= existing.depth) {
+                                    linesMap[parsed.multipv] = parsed
+                                }
+                            }
+                        } else if (line.startsWith("bestmove ")) {
+                            bestMove = line.split(Regex("\\s+")).getOrNull(1)?.takeIf { it != "(none)" }
+                            break
+                        }
+                    }
+                } finally {
+                    isGoActive = false
+                }
+                if (aborted) return@withLock null
                 val ev = buildPositionEval(fen, linesMap, bestMove, turnIsWhite)
                 evalCache[key] = ev
                 ev
@@ -473,16 +567,20 @@ class EngineService(private val context: Context) {
     }
 
     fun release() {
+        searchGeneration.incrementAndGet()
         searchJob?.cancel()
         try {
             if (process?.isAlive == true) {
-                writer?.write("quit\n")
-                writer?.flush()
+                synchronized(writerLock) {
+                    writer?.write("quit\n")
+                    writer?.flush()
+                }
             }
             process?.destroy()
         } catch (_: Exception) {
         }
         scope.cancel()
+        stopExecutor.shutdownNow()
         engineDispatcher.close()
     }
 }
