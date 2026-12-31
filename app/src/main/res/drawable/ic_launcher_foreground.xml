@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Crisp bold !! brilliant icon matching ChessLens -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,28h11v34h-11z M36,68h11v11h-11z M61,28h11v34h-11z M61,68h11v11h-11z" />
+</vector>
