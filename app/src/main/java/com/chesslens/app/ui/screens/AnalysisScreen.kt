@@ -49,6 +49,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -567,6 +568,7 @@ private fun SelfAnalysisPanel(
     onLongPressNode: (MoveNode) -> Unit
 ) {
     val matchingLiveEval = state.liveEval?.takeIf { it.fen == state.fen }
+    var depthMenuOpen by remember { mutableStateOf(false) }
 
     // Live Depth & Engine Toggle Bar
     FlowRow(
@@ -575,25 +577,61 @@ private fun SelfAnalysisPanel(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         val depthLabel = when {
-            state.batterySaverMs != null -> "${state.batterySaverMs / 1000}s cap"
-            state.analysisTargetDepth == 0 -> "Depth: ∞"
-            else -> "d${matchingLiveEval?.depth ?: 0}/${state.analysisTargetDepth}"
+            state.batterySaverMs != null -> "${state.batterySaverMs / 1000}s cap ▾"
+            state.analysisTargetDepth == 0 -> "Depth: ∞ ▾"
+            else -> "d${matchingLiveEval?.depth ?: 0}/${state.analysisTargetDepth} ▾"
         }
-        FilterChip(
-            selected = true,
-            onClick = {
-                when {
-                    state.batterySaverMs == null && state.analysisTargetDepth == 14 -> vm.setAnalysisDepth(18)
-                    state.batterySaverMs == null && state.analysisTargetDepth == 18 -> vm.setAnalysisDepth(22)
-                    state.batterySaverMs == null && state.analysisTargetDepth == 22 -> vm.setAnalysisDepth(0)
-                    state.batterySaverMs == null && state.analysisTargetDepth == 0 -> vm.setBatterySaverCap(5000)
-                    state.batterySaverMs == 5000 -> vm.setBatterySaverCap(10000)
-                    else -> vm.setAnalysisDepth(14)
+        Box {
+            FilterChip(
+                selected = true,
+                onClick = { depthMenuOpen = true },
+                label = { Text(depthLabel, fontSize = 10.sp, fontFamily = FontFamily.Monospace) },
+                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = ChessSurfaceRaised, selectedLabelColor = ChessText)
+            )
+            DropdownMenu(
+                expanded = depthMenuOpen,
+                onDismissRequest = { depthMenuOpen = false },
+                containerColor = ChessSurface
+            ) {
+                ANALYSIS_DEPTH_OPTIONS.forEach { (depth, label) ->
+                    val isSelected = state.batterySaverMs == null && state.analysisTargetDepth == depth
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isSelected) "✓ $label" else "   $label",
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (isSelected) ChessAccent else ChessText
+                            )
+                        },
+                        onClick = {
+                            depthMenuOpen = false
+                            vm.setAnalysisDepth(depth)
+                        }
+                    )
                 }
-            },
-            label = { Text(depthLabel, fontSize = 10.sp, fontFamily = FontFamily.Monospace) },
-            colors = FilterChipDefaults.filterChipColors(selectedContainerColor = ChessSurfaceRaised, selectedLabelColor = ChessText)
-        )
+                HorizontalDivider(color = Color(0x22FFFFFF))
+                listOf(5000 to "5s cap · Battery Saver", 10000 to "10s cap · Balanced").forEach { (ms, label) ->
+                    val isSelected = state.batterySaverMs == ms
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isSelected) "✓ $label" else "   $label",
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (isSelected) ChessAccent else ChessText
+                            )
+                        },
+                        onClick = {
+                            depthMenuOpen = false
+                            vm.setBatterySaverCap(ms)
+                        }
+                    )
+                }
+            }
+        }
         FilterChip(
             selected = state.engineEnabled,
             onClick = { vm.toggleEngine() },
@@ -838,6 +876,7 @@ private fun MoveTreeBranch(
 @Composable
 private fun GameReviewPanel(state: ChessUiState, vm: MainViewModel) {
     val opening = state.currentNode?.opening ?: state.reviewSummary?.opening
+    var reviewDepthMenuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -858,7 +897,51 @@ private fun GameReviewPanel(state: ChessUiState, vm: MainViewModel) {
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
+        Box {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (state.isReviewing) Color(0xFF24231F) else ChessSurfaceRaised)
+                    .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(8.dp))
+                    .clickable(enabled = !state.isReviewing) { reviewDepthMenuOpen = true }
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "d${state.reviewDepth} ▾",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (state.isReviewing) ChessMuted else ChessText
+                )
+            }
+            DropdownMenu(
+                expanded = reviewDepthMenuOpen,
+                onDismissRequest = { reviewDepthMenuOpen = false },
+                containerColor = ChessSurface
+            ) {
+                REVIEW_DEPTH_OPTIONS.forEach { (depth, label) ->
+                    val isSelected = state.reviewDepth == depth
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isSelected) "✓ $label" else "   $label",
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (isSelected) ChessAccent else ChessText
+                            )
+                        },
+                        onClick = {
+                            reviewDepthMenuOpen = false
+                            vm.setReviewDepth(depth)
+                        }
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.width(6.dp))
         if (state.isReviewing) {
             OutlinedButton(onClick = { vm.stopGameReview() }) {
                 Icon(Icons.Default.Stop, null, modifier = Modifier.size(14.dp), tint = Color(0xFFEF7D7A))
@@ -867,7 +950,7 @@ private fun GameReviewPanel(state: ChessUiState, vm: MainViewModel) {
             }
         } else {
             Button(
-                onClick = { vm.startGameReview(12) },
+                onClick = { vm.startGameReview(state.reviewDepth) },
                 colors = ButtonDefaults.buttonColors(containerColor = ChessAccent, contentColor = Color(0xFF14180F))
             ) {
                 Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
@@ -1101,3 +1184,17 @@ private fun PlayerRow(
 
 private fun curNodeForBack(node: MoveNode?): Boolean =
     node != null && (node.parent != null || !node.isInMainLine())
+
+private val REVIEW_DEPTH_OPTIONS = listOf(
+    8 to "d8  · Blitz",
+    10 to "d10 · Quick",
+    12 to "d12 · Fast",
+    14 to "d14 · Standard",
+    16 to "d16 · Strong",
+    18 to "d18 · Deep",
+    20 to "d20 · Very Deep",
+    22 to "d22 · Master",
+    24 to "d24 · Max"
+)
+
+private val ANALYSIS_DEPTH_OPTIONS = REVIEW_DEPTH_OPTIONS + (0 to "∞   · Infinite")

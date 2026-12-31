@@ -56,8 +56,9 @@ data class ChessUiState(
     val engineEnabled: Boolean = true,
     val showThreat: Boolean = false,
     val showFeedbackBadges: Boolean = true,
-    val analysisTargetDepth: Int = 18, // 14, 18, 22, or 0 for infinite
+    val analysisTargetDepth: Int = 18, // 8..24, or 0 for infinite
     val batterySaverMs: Int? = null,   // null, 5000, 10000
+    val reviewDepth: Int = 12,         // 8..24 (default 12 for fast mobile review)
     // Engine outputs
     val liveEval: PositionEvaluation? = null,
     val isSearching: Boolean = false,
@@ -415,8 +416,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Full Game Review (Sequential MultiPV 2, depth 12 + 2.2s movetime cap for smooth mobile speed) ---
-    fun startGameReview(depth: Int = 12) {
+    fun setReviewDepth(depth: Int) {
+        _uiState.update { it.copy(reviewDepth = depth.coerceIn(8, 24)) }
+    }
+
+    // --- Full Game Review (Sequential MultiPV 2, user-selectable depth d8..d24 with scaled movetime cap) ---
+    fun startGameReview(depth: Int = _uiState.value.reviewDepth) {
+        val safeDepth = depth.coerceIn(8, 24)
+        val moveTimeCapMs = when {
+            safeDepth <= 10 -> 1200
+            safeDepth <= 12 -> 2200
+            safeDepth <= 14 -> 3500
+            safeDepth <= 16 -> 5500
+            safeDepth <= 18 -> 8000
+            safeDepth <= 20 -> 12000
+            else -> 20000
+        }
         val snapshotMain = tree.mainLineNodes()
         if (snapshotMain.isEmpty()) {
             toast("Load or play a game first to run Game Review")
@@ -427,6 +442,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 mode = AppMode.GAME_REVIEW,
+                reviewDepth = safeDepth,
                 isReviewing = true,
                 reviewProgress = 0f,
                 evalByPly = emptyMap()
@@ -442,7 +458,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val evalMap = LinkedHashMap<Int, PositionEvaluation>()
                 var prevEpl: Double? = null
 
-                val rootEval = engine.evaluatePosition(rootFen, depth = depth, multiPv = 2)
+                val rootEval = engine.evaluatePosition(rootFen, depth = safeDepth, multiPv = 2, maxMoveTimeMs = moveTimeCapMs)
                     ?: return@launch
                 evalMap[0] = rootEval
                 tree.updateNodeMetadata(
@@ -459,7 +475,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val curMain = tree.mainLineNodes()
                     val node = curMain.getOrNull(idx) ?: break
                     val evBefore = evalMap[idx] ?: break
-                    val evAfter = engine.evaluatePosition(node.fen, depth = depth, multiPv = 2)
+                    val evAfter = engine.evaluatePosition(node.fen, depth = safeDepth, multiPv = 2, maxMoveTimeMs = moveTimeCapMs)
                         ?: break
                     evalMap[idx + 1] = evAfter
 
